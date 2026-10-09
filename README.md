@@ -71,33 +71,104 @@ systemctl status tinyproxy
 ```
 </details>
 
-# 依赖处理
+## 首次安装（Debian/Ubuntu）
+
+以下命令需要能够访问系统软件源、Python 包源和 Camoufox 下载地址。建议使用普通用户执行；脚本会在安装系统软件包时调用 `sudo`。如果当前已经是 `root`，脚本会直接执行 `apt-get`。
+
+### 推荐：使用仓库安装脚本
+
+在项目根目录执行：
 
 ```bash
-# 依赖安装 playwright
-apt update
-apt install -y \
-  libgtk-3-0 \
-  libdbus-glib-1-2 \
-  libxt6 \
-  libx11-xcb1 \
-  libxcomposite1 \
-  libxdamage1 \
-  libxrandr2 \
-  libnss3 \
-  libxss1 \
-  libatk-bridge2.0-0 \
-  libdrm2 \
-  libgbm1 \
-  libxshmfence1
+bash ./fix_ubuntu_tiny_dependency.sh
+cp .env.example .env
+chmod 600 .env
+```
 
-apt install -y libasound2t64
+然后编辑 `.env`，至少填写 `EMAIL` 和 `PASSWORD`。使用安装脚本创建的虚拟环境启动：
 
-apt install   libasound2  
+```bash
+./.venv/bin/python main.py
+```
 
-pip install camoufox
-python -m camoufox fetch
+`fix_ubuntu_tiny_dependency.sh` 会完成：
 
+1. 安装 Python、Xvfb、FFmpeg、字体以及 Camoufox/Firefox 所需的 GTK、DBus、X11、NSS、音频等系统库。
+2. 创建或更新项目内的 `.venv`。
+3. 安装 `requirements.txt` 中的 Python 依赖。
+4. 执行 `playwright install-deps firefox` 安装 Firefox 运行时依赖。
+5. 执行 `python -m camoufox fetch` 下载 Camoufox 自己的浏览器版本。
+6. 启动一次无头浏览器访问 `https://example.com`，确认安装可用。
+
+脚本可以重复执行。系统软件包由 APT 管理，安装产生的系统级变化不会由脚本自动回滚。
+
+### 手动安装
+
+不使用安装脚本时，可按以下顺序执行。请确保安装依赖、下载 Camoufox 和运行程序时使用同一个用户：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends \
+  ca-certificates \
+  python3 \
+  python3-pip \
+  python3-venv \
+  xvfb \
+  ffmpeg \
+  fonts-noto-cjk
+
+python3 -m venv .venv
+./.venv/bin/python -m pip install --upgrade pip setuptools wheel
+./.venv/bin/python -m pip install -r requirements.txt
+
+# 当前用户不是 root 时保留 sudo；root 用户去掉 sudo。
+sudo ./.venv/bin/python -m playwright install-deps firefox
+./.venv/bin/python -m camoufox fetch
+
+cp .env.example .env
+chmod 600 .env
+./.venv/bin/python main.py
+```
+
+不要执行 `playwright install firefox`：Camoufox 使用自己的 Firefox build，只需要 Playwright 帮它安装系统依赖。
+
+### Camoufox 启动失败排查
+
+如果日志包含：
+
+```text
+libgtk-3.so.0: cannot open shared object file
+Couldn't load XPCOM
+```
+
+说明 Firefox 系统库没有安装完整。优先重新执行：
+
+```bash
+sudo ./.venv/bin/python -m playwright install-deps firefox
+```
+
+在 Debian 11/PVE 7 上，也可以先补最直接缺失的 GTK 3 库，再重新启动：
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libgtk-3-0
+ldconfig -p | grep libgtk-3
+./.venv/bin/python main.py
+```
+
+如果 `apt-get update` 提示某个 Bullseye `Release file ... is expired`，先检查并修复已经失效的软件源，不要跳过签名或关闭安全校验：
+
+```bash
+grep -RniE 'bullseye|debian-security' \
+  /etc/apt/sources.list \
+  /etc/apt/sources.list.d/
+```
+
+如果命令行显示已经激活 `.venv`，但 traceback 仍然从 `/root/.pyenv/...` 加载 Camoufox，可通过下面命令确认实际解释器，并始终使用 `.venv/bin/python` 启动：
+
+```bash
+./.venv/bin/python -c 'import sys; print(sys.executable)'
+./.venv/bin/python -c 'import camoufox; print(camoufox.__file__)'
 ```
 
 我想去西門町，和大家一起喝珍珠奶茶。
