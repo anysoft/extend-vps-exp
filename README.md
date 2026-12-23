@@ -46,6 +46,48 @@ DEBUG=true \
 
 `NOTICE_BARK_DEVICE_KEY` 支持填写多个 Bark 设备 key，使用英文逗号分隔；通知会依次发送到每个设备。
 
+## 登录页提示安全检查失败
+
+如果 XServer 提示安全检查失败并建议刷新，且账号、密码输入框仍为空，脚本会分别等待 2 秒、4 秒，最多重新打开登录页两次。刷新后仅等待页面自行完成验证。填表前的检查和两次刷新共用 120 秒，未收到验证结果就停止并告警。账号锁定、密码错误、已填表或页面已安排自动提交时不会触发刷新。
+
+## 服务器检查与更新浏览器
+
+`main.py` 不会在每次运行时升级浏览器。启动日志中的 `Execution host` 会显示执行主机、解释器路径和包版本，实际启动浏览器后还会记录 `Running browser version`。命中到期日缓存时不会启动浏览器。
+
+以定时任务的用户进入项目目录，将 `PY` 设为该任务使用的 Python 路径。以下命令可在旧版 Camoufox 上查看当前版本并更新到该包支持的浏览器版本。升级请避开任务执行时间，提前备份 `camoufox path` 输出的浏览器目录，旧版本在更新时可能先清理缓存。
+
+```bash
+PY="$PWD/.venv/bin/python"
+"$PY" -m camoufox path
+"$PY" -m camoufox version
+"$PY" -m camoufox fetch
+"$PY" -m camoufox version
+```
+
+旧包显示已是最新兼容版本时，重复执行 `fetch` 不会跨版本升级 Python 包。上游已将 [Camoufox 更名为 Camoucat](https://pypi.org/project/camoufox/)，新版保留了旧导入路径。建议先在一个节点用 Python 3.11 或更高版本建立单独的虚拟环境，保留原环境以便回退。下面的步骤会安装项目依赖、下载[配套浏览器](https://camoubrowser.com/python/installation/)并离线检查启动，不会运行续期任务。
+
+```bash
+"$PY" -m venv .venv-next
+NEXT="$PWD/.venv-next/bin/python"
+"$NEXT" -m pip install --upgrade pip
+"$NEXT" -m pip install -r requirements.txt 'camoucat[geoip]'
+"$NEXT" -m pip check
+"$NEXT" -m camoucat fetch
+"$NEXT" -m camoucat version
+"$NEXT" - <<'PY'
+import asyncio
+import main
+
+async def check():
+    async with main.AsyncCamoufox(headless=True) as browser:
+        print('Browser version', browser.version)
+
+asyncio.run(check())
+PY
+```
+
+确认启动成功后，将该节点的定时任务解释器改为项目目录下的 `.venv-next/bin/python`。如遇兼容问题可切回原解释器。浏览器缓存可能由同一系统用户的多个环境共享，建议保留升级前的缓存备份。
+
 ## 本地图片验证码识别
 
 XServer 数字验证码现在由 Python 进程内的 TensorFlow/Keras 模型识别，不再调用公共 Cloud Run OCR API。模型固定放在 `captcha/xserver_captcha.keras`，程序使用相对于模块文件的绝对路径加载，因此不依赖启动时的工作目录。模型会延迟加载一次并在后续识别中复用。

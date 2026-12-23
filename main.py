@@ -13,11 +13,12 @@ import logging
 import aiohttp
 import time
 from datetime import date, datetime
+from importlib.metadata import PackageNotFoundError, version as package_version
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
-from browserforge.fingerprints import Screen
 from camoufox.async_api import AsyncCamoufox
+from camoufox.utils import Screen
 from playwright.async_api import Error as PlaywrightError
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 from playwright_captcha.utils.camoufox_add_init_script.add_init_script import get_addon_path
@@ -44,6 +45,8 @@ LOGIN_PASSWORD_SELECTOR = '#user_password'
 LOGIN_SUBMIT_SELECTOR = '#login-submit, #login_area input[type="submit"][name="action_user_login"]'
 LOGIN_TURNSTILE_GRACE_SECONDS = 5
 LOGIN_TURNSTILE_TIMEOUT_MS = 120000
+LOGIN_TURNSTILE_STOP_STATES = {'clock_error', 'load_failed', 'verification_failed', 'reload_suggested'}
+LOGIN_REFRESH_DELAYS = (2, 4)
 OTP_INPUT_SELECTOR = 'input[name="auth_code"]'
 OTP_REMEMBER_DEVICE_SELECTOR = 'input[name="remember_device"][value="1"]'
 OTP_SUBMIT_SELECTOR = (
@@ -1013,6 +1016,11 @@ async def login_turnstile_state(page) -> str:
         const error = form.querySelector('#turnstile-error');
         if (error?.getClientRects().length && getComputedStyle(error).visibility !== 'hidden') {
             const message = error.textContent.trim();
+            if (message.includes('セキュリティチェックに失敗しました')) {
+                const empty = form.querySelector('#memberid')?.value === '' &&
+                    form.querySelector('#user_password')?.value === '';
+                return empty && message.includes('ページを再読み込み') ? 'reload_suggested' : 'verification_failed';
+            }
             // XServer also uses the error box to announce a queued, automatic submit.
             if (message.includes('完了すると自動で送信されます')) return 'auto_submit';
             if (message.includes('有効期限')) return 'expired';
@@ -1056,16 +1064,22 @@ def login_verification_problem(state: str) -> str:
         'pending': '登录表单仍未收到验证结果',
         'auto_submit': '页面正在等待验证完成后自动提交',
         'expired': '验证已过期',
+        'verification_failed': 'XServer 提示安全检查失败',
+        'reload_suggested': 'XServer 提示安全检查失败，建议重新加载登录页',
         'load_failed': '验证控件加载失败，请检查网络或拦截设置',
         'clock_error': '验证失败，请检查主机时间',
         'timeout': '页面提示验证超时',
     }.get(state, '登录页面提示验证失败')
 
 
-async def ensure_login_turnstile(page, timeout_ms: int = LOGIN_TURNSTILE_TIMEOUT_MS, *, previous: str | None = None) -> str:
+async def ensure_login_turnstile(
+    page, timeout_ms: int = LOGIN_TURNSTILE_TIMEOUT_MS, *, previous: str | None = None,
+    passive: bool = False,
+) -> str:
     started = time.monotonic()
     deadline = started + timeout_ms / 1000
-    required = previous == 'ready'
+    before_fill = previous is None
+    required = previous == 'ready' or passive
     task = None
     try:
         while True:
@@ -1076,21 +1090,61 @@ async def ensure_login_turnstile(page, timeout_ms: int = LOGIN_TURNSTILE_TIMEOUT
                 logging.info('Login Turnstile state: %s', state)
             if state in ('ready', 'auto_submit') or (state == 'absent' and not required):
                 return state
+            if state == 'reload_suggested' and before_fill:
+                return state
             # A temporary disappearance during a re-render is not a successful check.
             required = True
             previous = state
             now = time.monotonic()
-            if now >= deadline or state in ('clock_error', 'load_failed'):
+            if now >= deadline or state in LOGIN_TURNSTILE_STOP_STATES:
                 raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），未提交账号密码')
             # Give automatic verification a chance to finish. Only the form's
             # response can confirm success, regardless of when the task exits.
-            if state == 'pending' and task is None and now - started >= LOGIN_TURNSTILE_GRACE_SECONDS:
+            if not passive and state == 'pending' and task is None and now - started >= LOGIN_TURNSTILE_GRACE_SECONDS:
                 task = asyncio.create_task(run_login_solver(page))
             await asyncio.sleep(min(0.25, deadline - now))
     finally:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def check_login_before_fill(page) -> tuple[str, bool]:
+    # Only a site-requested refresh of an empty form is safe. The verification
+    # task has already been cancelled and cleaned up when the check returns.
+    deadline = time.monotonic() + LOGIN_TURNSTILE_TIMEOUT_MS / 1000
+    refreshes = 0
+    passive = False
+    while True:
+        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+        state = await ensure_login_turnstile(page, timeout_ms=remaining, passive=passive)
+        if state != 'reload_suggested':
+            return state, passive
+        passive = True
+        if refreshes >= len(LOGIN_REFRESH_DELAYS) or page.url != LOGIN_URL:
+            break
+        delay = LOGIN_REFRESH_DELAYS[refreshes]
+        if time.monotonic() + delay >= deadline:
+            break
+        logging.warning('XServer requested a login page refresh. Waiting %s seconds...', delay)
+        await asyncio.sleep(delay)
+        try:
+            if await is_login_transition_started(page):
+                return 'advanced', True
+            if page.url != LOGIN_URL or await login_turnstile_state(page) != 'reload_suggested':
+                continue
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                break
+            refreshes += 1
+            logging.info('Reopening login page (%s/%s)...', refreshes, len(LOGIN_REFRESH_DELAYS))
+            # A fresh GET cannot replay a POST. Do not multiply retries via goto_with_retries.
+            await page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=min(30000, remaining))
+        except PlaywrightError as exc:
+            if login_url_has_advanced(page.url):
+                return 'advanced', True
+            raise LoginStoppedError('重新加载 XServer 登录页失败，未提交账号密码') from exc
+    raise LoginStoppedError(f'Cloudflare Turnstile 安全检查失败（已刷新登录页 {refreshes} 次），未提交账号密码')
 
 
 async def wait_for_primary_login(page, *, auto_submit: bool, timeout_ms: int = 30000):
@@ -1111,7 +1165,7 @@ async def wait_for_primary_login(page, *, auto_submit: bool, timeout_ms: int = 3
             logging.info('XServer queued the login form for automatic submission.')
             auto_submit = True
             deadline = started + LOGIN_TURNSTILE_TIMEOUT_MS / 1000
-        if time.monotonic() >= deadline or state in ('clock_error', 'load_failed'):
+        if time.monotonic() >= deadline or state in LOGIN_TURNSTILE_STOP_STATES:
             if state not in ('ready', 'absent'):
                 raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），已停止重复提交')
             raise LoginStoppedError('等待 XServer 登录跳转超时，已停止重复提交')
@@ -1125,18 +1179,18 @@ async def submit_primary_login(page, email: str, password: str):
         logging.info('Primary login form is not needed; current state is %s.', state)
         return
 
-    verification = await ensure_login_turnstile(page)
+    verification, passive = await check_login_before_fill(page)
     if verification in ('absent', 'ready'):
         await page.locator(LOGIN_MEMBER_ID_SELECTOR).fill(email)
         await page.locator(LOGIN_PASSWORD_SELECTOR).fill(password)
         # The widget may appear, reset or expire while the form is filled.
-        verification = await ensure_login_turnstile(page, previous=verification)
+        verification = await ensure_login_turnstile(page, previous=verification, passive=passive)
     if verification == 'advanced':
         return
     try:
         # XServer may defer a single submit until verification completes.
         # Never retry the click or use a DOM fallback while that request is pending.
-        if verification != 'auto_submit':
+        if verification in ('ready', 'absent'):
             if not await page.evaluate("""() => !!(
                 document.querySelector('#memberid')?.value.trim() && document.querySelector('#user_password')?.value
             )"""):
@@ -1535,6 +1589,13 @@ async def close_free_user_campaign_modal(page):
 
 async def main():
     load_local_env()
+    packages = []
+    for name in ('camoufox', 'camoucat', 'playwright'):
+        try:
+            packages.append(f'{name}={package_version(name)}')
+        except PackageNotFoundError:
+            continue
+    logging.info('Execution host: %s python=%s %s', socket.gethostname(), sys.executable, ' '.join(packages))
 
     email = os.getenv('EMAIL', '')
     password = os.getenv('PASSWORD', '')
@@ -1581,6 +1642,7 @@ async def main():
     
     logging.info('Launching Camoufox in Python...')
     async with AsyncCamoufox(**options) as browser:
+        logging.info('Running browser version: %s', browser.version)
         context = await create_browser_context(browser)
         page = await context.new_page()
         #context = await browser.new_context()

@@ -13,6 +13,7 @@ venv/
 
 skip_renewal.png
 .venv/
+.venv-next/
 .python-version 
 install.sh 
 renewal_state.json

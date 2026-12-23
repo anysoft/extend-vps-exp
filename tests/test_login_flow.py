@@ -133,6 +133,7 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
     def login_page(self, state):
         page = self.rejection_page('')
         page.is_closed.return_value = False
+        page.goto = AsyncMock()
         page.evaluate = AsyncMock(return_value=state)
         page.locator.return_value.fill = AsyncMock()
         page.locator.return_value.click = AsyncMock()
@@ -220,6 +221,116 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
             with self.assertRaisesRegex(main.LoginStoppedError, '验证控件加载失败'):
                 await main.submit_primary_login(page, 'test', 'test')
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_explicit_security_failure_cancels_work_and_stops_outer_retries(self):
+        page = self.login_page('pending')
+        cancelled = asyncio.Event()
+
+        async def interaction(_):
+            page.evaluate.return_value = 'verification_failed'
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        with (
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
+            patch.object(main, 'run_login_solver', side_effect=interaction) as task,
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form') as entry,
+        ):
+            with self.assertRaisesRegex(main.LoginStoppedError, '安全检查失败.*未提交账号密码'):
+                await asyncio.wait_for(main.retry_browser_operation(
+                    lambda: main.submit_primary_login(page, 'test', 'test'), 'dashboard'
+                ), timeout=2)
+        entry.assert_awaited_once()
+        task.assert_awaited_once()
+        self.assertTrue(cancelled.is_set())
+        page.locator.return_value.fill.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_security_failure_after_queued_submit_never_clicks(self):
+        page = self.login_page('auto_submit')
+        page.evaluate.side_effect = ['auto_submit', 'verification_failed']
+        with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
+            with self.assertRaisesRegex(main.LoginStoppedError, '安全检查失败.*已停止重复提交'):
+                await main.submit_primary_login(page, 'test', 'test')
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_refresh_twice_then_only_one_login_submission(self):
+        page = self.login_page('reload_suggested')
+        page.evaluate.side_effect = ['reload_suggested'] * 4 + ['pending', 'ready', 'ready', True]
+
+        async def submitted(**kwargs):
+            page.url = main.DASHBOARD_URL
+
+        page.locator.return_value.click.side_effect = submitted
+        with (
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main.asyncio, 'sleep', new=AsyncMock()) as sleep,
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
+            patch.object(main, 'run_login_solver') as task,
+        ):
+            await main.submit_primary_login(page, 'test', 'test')
+        self.assertEqual(page.goto.await_count, 2)
+        for call in page.goto.await_args_list:
+            self.assertEqual(call.args, (main.LOGIN_URL,))
+        self.assertEqual([call.args[0] for call in sleep.await_args_list[:2]], [2, 4])
+        self.assertEqual(page.locator.return_value.fill.await_count, 2)
+        page.locator.return_value.click.assert_awaited_once()
+        task.assert_not_called()
+
+    async def test_refresh_budget_is_not_multiplied_by_browser_recovery(self):
+        page = self.login_page('reload_suggested')
+        page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+        with (
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main, 'safe_is_visible', return_value=False),
+            patch.object(main.asyncio, 'sleep', new=AsyncMock()),
+        ):
+            with self.assertRaisesRegex(main.LoginStoppedError, '已刷新登录页 2 次.*未提交账号密码'):
+                await main.retry_browser_operation(
+                    lambda: main.ensure_dashboard_loaded(page, '', 'test', 'test'), 'dashboard'
+                )
+        self.assertEqual(page.goto.await_count, 2)
+        page.locator.return_value.fill.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_refresh_aborted_if_user_is_locked_during_delay(self):
+        page = self.login_page('reload_suggested')
+
+        async def locked(_):
+            page.locator.return_value.all_inner_texts.return_value = ['アカウントをロックしました']
+
+        with (
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main.asyncio, 'sleep', side_effect=locked),
+        ):
+            with self.assertRaises(main.LoginRejectedError):
+                await main.submit_primary_login(page, 'test', 'test')
+        page.goto.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_queued_form_during_refresh_delay_is_left_alone(self):
+        page = self.login_page('reload_suggested')
+        page.evaluate.side_effect = ['reload_suggested', 'auto_submit', 'auto_submit']
+        with (
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main.asyncio, 'sleep', new=AsyncMock()),
+            patch.object(main, 'wait_for_primary_login') as wait,
+        ):
+            await main.submit_primary_login(page, 'test', 'test')
+        wait.assert_awaited_once_with(page, auto_submit=True)
+        page.goto.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_refresh_not_allowed_once_credentials_are_filled(self):
+        page = self.login_page('ready')
+        page.evaluate.side_effect = ['ready', 'reload_suggested']
+        with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
+            with self.assertRaisesRegex(main.LoginStoppedError, '未提交账号密码'):
+                await main.submit_primary_login(page, 'test', 'test')
+        page.goto.assert_not_awaited()
         page.locator.return_value.click.assert_not_awaited()
 
     async def test_expired_widget_cannot_use_an_old_response(self):

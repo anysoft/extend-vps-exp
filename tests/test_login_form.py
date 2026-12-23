@@ -79,6 +79,55 @@ class LoginFormTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await main.login_turnstile_state(self.page), 'absent')
 
+    async def test_explicit_security_failure_takes_priority_over_old_response(self):
+        await self.response.evaluate("el => el.value = 'old'")
+        error = self.page.locator('#turnstile-error')
+        await error.evaluate("""el => {
+            el.textContent = 'セキュリティチェックに失敗しました。ページを再読み込みするか、別のブラウザでお試しください。';
+        }""")
+        self.assertEqual(await main.login_turnstile_state(self.page), 'reload_suggested')
+        with self.assertRaisesRegex(main.LoginStoppedError, '安全检查失败.*未提交账号密码'):
+            await asyncio.wait_for(main.submit_primary_login(self.page, 'user', 'password'), timeout=3)
+        self.assertEqual(await self.submissions.text_content(), '')
+        self.assertEqual(await self.page.locator('#user_password').input_value(), '')
+        await error.evaluate('el => el.hidden = true')
+        self.assertEqual(await main.login_turnstile_state(self.page), 'ready')
+
+    async def test_site_requested_refresh_recovers_before_filling_credentials(self):
+        await self.page.locator('#turnstile-error').evaluate(
+            "el => el.textContent = 'セキュリティチェックに失敗しました。ページを再読み込みするか、別のブラウザでお試しください。'"
+        )
+
+        async def reopen(url, **kwargs):
+            self.assertEqual(await self.page.locator('#memberid').input_value(), '')
+            self.assertEqual(await self.page.locator('#user_password').input_value(), '')
+            await self.page.add_script_tag(content="""
+                document.querySelector('#turnstile-error').textContent = '';
+                setTimeout(() => response.value = 'complete', 100);
+            """)
+
+        with (
+            patch.object(main, 'LOGIN_URL', self.page.url),
+            patch.object(main, 'LOGIN_REFRESH_DELAYS', (0, 0)),
+            patch.object(self.page, 'goto', side_effect=reopen) as go,
+        ):
+            await asyncio.wait_for(main.submit_primary_login(self.page, 'user', 'password'), timeout=5)
+        go.assert_awaited_once()
+        self.assertEqual(await self.submissions.text_content(), 'ok')
+
+    async def test_security_failure_after_click_stops_without_second_submit(self):
+        await self.page.add_script_tag(content="""
+            response.value = 'complete';
+            document.querySelector('#login_area').onsubmit = event => {
+                event.preventDefault();
+                record(true);
+                document.querySelector('#turnstile-error').textContent = 'セキュリティチェックに失敗しました。';
+            };
+        """)
+        with self.assertRaisesRegex(main.LoginStoppedError, '安全检查失败.*已停止重复提交'):
+            await asyncio.wait_for(main.submit_primary_login(self.page, 'user', 'password'), timeout=3)
+        self.assertEqual(await self.submissions.text_content(), 'ok')
+
     async def test_delayed_response_submits_once(self):
         await self.page.add_script_tag(content="setTimeout(() => response.value = 'complete', 300)")
         with patch.object(main, 'ClickSolver') as solver:
