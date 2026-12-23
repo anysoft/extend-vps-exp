@@ -14,7 +14,7 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             patch.object(main, 'load_local_env'),
             patch.object(main, 'load_local_state', return_value={}),
             patch.object(main, 'get_addon_path', return_value='addon'),
-            patch.object(main, 'AsyncCamoucat', return_value=browser_manager),
+            patch.object(main, 'AsyncCamoucat', return_value=browser_manager) as launch,
             patch.object(main, 'capture_diagnostics') as diagnostics,
             patch.object(main, 'send_notice') as notice,
             self.assertLogs(level='ERROR'),
@@ -22,6 +22,9 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         ):
             await main.main()
         self.assertEqual(result.exception.code, 1)
+        launch.assert_called_once()
+        for option in ('os', 'screen', 'window'):
+            self.assertNotIn(option, launch.call_args.kwargs)
         diagnostics.assert_not_awaited()
         notice.assert_awaited_once()
         message = notice.await_args.args[0]

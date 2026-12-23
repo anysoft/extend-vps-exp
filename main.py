@@ -21,12 +21,10 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 if find_spec('camoucat') is not None:
     from camoucat.async_api import AsyncCamoucat
     from camoucat.exceptions import CamoucatNotInstalled as BrowserNotInstalled
-    from camoucat.utils import Screen
 else:
     # Existing servers may update the checkout before installing requirements.
     from camoufox.async_api import AsyncCamoufox as AsyncCamoucat
     from camoufox.exceptions import CamoufoxNotInstalled as BrowserNotInstalled
-    from camoufox.utils import Screen
 from playwright.async_api import Error as PlaywrightError
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 from playwright_captcha.utils.camoufox_add_init_script.add_init_script import get_addon_path
@@ -1642,13 +1640,12 @@ async def run_renewal():
         )
         return
 
+    # Let the launcher choose compatible display defaults. The recording size
+    # is not a limit on the browser's screen dimensions.
     options = {
         'headless': not debug_mode,
         'humanize': True,
         'geoip': True,
-        'os': 'macos',
-        'screen': Screen(max_width=1280, max_height=720),
-        'window': (1280, 720),
         'locale': 'ja-JP',
         'disable_coop': True,
         'i_know_what_im_doing': True,
