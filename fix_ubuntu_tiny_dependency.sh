@@ -1,30 +1,47 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+IFS=$'\n\t'
+umask 027
 
 export DEBIAN_FRONTEND=noninteractive
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VENV_DIR="${VENV_DIR:-${SCRIPT_DIR}/.venv}"
-USE_VENV="${USE_VENV:-1}"
+readonly SCRIPT_DIR
+readonly VENV_DIR="${VENV_DIR:-${SCRIPT_DIR}/.venv}"
+readonly USE_VENV="${USE_VENV:-1}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+SUDO=()
 
 log() {
-  printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"
+  printf '[%s] INFO %s\n' "$(date '+%F %T')" "$*"
 }
 
 die() {
-  printf '\nERROR: %s\n' "$*" >&2
+  printf '[%s] ERROR %s\n' "$(date '+%F %T')" "$*" >&2
   exit 1
 }
 
-if ! command -v apt-get >/dev/null 2>&1; then
-  die "This script only supports Debian/Ubuntu systems with apt-get."
-fi
-
-if [ "$(id -u)" -eq 0 ]; then
-  SUDO=()
-else
-  command -v sudo >/dev/null 2>&1 || die "sudo is required when not running as root."
-  SUDO=(sudo)
-fi
+preflight() {
+  [[ -r "$SCRIPT_DIR/requirements.txt" ]] || die "Missing requirements.txt in $SCRIPT_DIR"
+  [[ "$USE_VENV" == 0 || "$USE_VENV" == 1 ]] || die "USE_VENV must be 0 or 1."
+  [[ "$(uname -s)" == Linux ]] || die "This installer requires Linux."
+  case "$(uname -m)" in
+    x86_64|aarch64|arm64) ;;
+    *) die "Use a 64-bit x86 or ARM host." ;;
+  esac
+  command -v flock >/dev/null || die "Install util-linux for flock."
+  # Lock this checkout without creating a persistent lock file.
+  exec 9<"$SCRIPT_DIR"
+  flock -n 9 || die "Another installer is running in $SCRIPT_DIR."
+  if [[ "$1" == full ]]; then
+    grep -Eiq '^(ID|ID_LIKE)=.*(debian|ubuntu)' /etc/os-release ||
+      die "The full install requires Debian/Ubuntu Linux."
+    command -v apt-get >/dev/null || die "The full install requires apt-get."
+    if (( EUID != 0 )); then
+      command -v sudo >/dev/null || die "The full install requires sudo or root."
+      SUDO=(sudo)
+    fi
+  fi
+}
 
 apt_update() {
   log "Updating apt package index..."
@@ -32,6 +49,7 @@ apt_update() {
 }
 
 apt_install() {
+  local IFS=' '
   log "Installing: $*"
   "${SUDO[@]}" apt-get install -y --no-install-recommends "$@"
 }
@@ -104,27 +122,33 @@ ensure_browser_libs() {
 }
 
 resolve_python() {
-  if [ "$USE_VENV" = "1" ]; then
-    log "Creating/updating Python virtualenv: ${VENV_DIR}"
-    python3 -m venv "$VENV_DIR"
+  if [[ "$USE_VENV" == 1 && -x "$VENV_DIR/bin/python" ]]; then
+    [[ -f "$VENV_DIR/pyvenv.cfg" ]] || die "Expected a virtual environment at $VENV_DIR."
+    log "Reusing virtual environment $VENV_DIR"
     PYTHON_BIN="${VENV_DIR}/bin/python"
   else
-    PYTHON_BIN="${PYTHON_BIN:-python3}"
+    command -v "$PYTHON_BIN" >/dev/null || die "Python not found. Set PYTHON_BIN to your Python 3.11+ executable."
   fi
 
-  "$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel
+  "$PYTHON_BIN" -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+    die "Camoucat requires Python 3.11+. Select a newer PYTHON_BIN and a new VENV_DIR."
+  if [[ "$USE_VENV" == 1 && ! -x "$VENV_DIR/bin/python" ]]; then
+    if [[ -e "$VENV_DIR" ]]; then
+      [[ -d "$VENV_DIR" && -z "$(find "$VENV_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]] ||
+        die "No working Python at $VENV_DIR. Select an empty directory with VENV_DIR."
+    fi
+    log "Creating virtual environment $VENV_DIR"
+    "$PYTHON_BIN" -m venv "$VENV_DIR"
+    PYTHON_BIN="$VENV_DIR/bin/python"
+    "$PYTHON_BIN" -m pip install --upgrade pip
+  fi
+  "$PYTHON_BIN" -c 'import sys; print("Python", sys.version.split()[0], sys.executable)'
 }
 
 install_python_deps() {
-  if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
-    log "Installing Python dependencies from requirements.txt..."
-    "$PYTHON_BIN" -m pip install -r "${SCRIPT_DIR}/requirements.txt"
-  else
-    log "requirements.txt not found; installing core packages only..."
-    "$PYTHON_BIN" -m pip install 'camoufox[geoip]' aiohttp playwright-captcha 'tensorflow==2.18.1'
-  fi
-
-  "$PYTHON_BIN" -m pip install --upgrade camoufox browserforge
+  log "Installing the project requirements..."
+  "$PYTHON_BIN" -m pip install -r "$SCRIPT_DIR/requirements.txt"
+  "$PYTHON_BIN" -m pip check
 }
 
 install_playwright_deps() {
@@ -132,34 +156,68 @@ install_playwright_deps() {
   "$PYTHON_BIN" -m playwright install-deps firefox
 }
 
-fetch_camoufox() {
-  log "Fetching Camoufox browser binary..."
-  "$PYTHON_BIN" -m camoufox fetch
+prepare_browser_cache() {
+  # Keep Camoucat from falling back to the legacy Camoufox directory.
+  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/camoucat"
+  local entry
+  [[ ! -L "$cache_dir" ]] || die "Use a separate Camoucat cache directory at $cache_dir."
+  mkdir -p -- "$cache_dir"
+  # The launcher clears unmarked caches. An interrupted fetch can leave empty directories.
+  if [[ ! -f "$cache_dir/.0.5_FLAG" ]]; then
+    entry="$(find "$cache_dir" -mindepth 1 ! -type d -print -quit)"
+    [[ -z "$entry" ]] || die "Move the incompatible cache at $cache_dir to a backup before retrying."
+  fi
+}
+
+fetch_camoucat() {
+  log "Fetching the matching Camoucat browser..."
+  "$PYTHON_BIN" -m camoucat fetch
 }
 
 verify_installation() {
-  log "Verifying Camoufox installation..."
+  log "Checking Camoucat startup without logging in..."
   "$PYTHON_BIN" - <<'PY'
 import asyncio
-from camoufox.async_api import AsyncCamoufox
+from importlib.metadata import version
+from camoucat.async_api import AsyncCamoucat
 
 async def main():
-    async with AsyncCamoufox(headless=True) as browser:
-        page = await browser.new_page()
-        await page.goto("https://example.com", wait_until="domcontentloaded", timeout=60000)
-        print(await page.title())
+    async with AsyncCamoucat(headless=True) as browser:
+        page = await browser.new_page(offline=True)
+        await page.set_content("<title>Camoucat OK</title>")
+        if await page.title() != "Camoucat OK":
+            raise RuntimeError("Browser page check failed")
+        print("Camoucat", version("camoucat"), "browser", browser.version)
 
 asyncio.run(main())
 PY
 }
 
-apt_update
-ensure_base_tools
-ensure_browser_libs
-resolve_python
-install_python_deps
-install_playwright_deps
-fetch_camoufox
-verify_installation
+main() {
+  local mode=full
+  if (( $# == 1 )) && [[ "$1" == --python-only ]]; then
+    mode=python-only
+  elif (( $# != 0 )); then
+    die "Usage: $0 [--python-only]"
+  fi
+  preflight "$mode"
+  if [[ "$mode" == full ]]; then
+    apt_update
+    ensure_base_tools
+    ensure_browser_libs
+  fi
+  resolve_python
+  prepare_browser_cache
+  install_python_deps
+  if [[ "$mode" == full ]]; then
+    install_playwright_deps
+  fi
+  fetch_camoucat
+  verify_installation
+  log "Done. Use this Python for the bot: ${PYTHON_BIN}"
+}
 
-log "Done. Use this Python for the bot: ${PYTHON_BIN}"
+trap 'die "Installation failed at line $LINENO. Check the preceding output before retrying."' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+main "$@"

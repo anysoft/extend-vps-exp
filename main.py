@@ -19,11 +19,12 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 if find_spec('camoucat') is not None:
-    from camoucat.async_api import AsyncCamoucat as AsyncCamoufox
+    from camoucat.async_api import AsyncCamoucat
     from camoucat.exceptions import CamoucatNotInstalled as BrowserNotInstalled
     from camoucat.utils import Screen
 else:
-    from camoufox.async_api import AsyncCamoufox
+    # Existing servers may update the checkout before installing requirements.
+    from camoufox.async_api import AsyncCamoufox as AsyncCamoucat
     from camoufox.exceptions import CamoufoxNotInstalled as BrowserNotInstalled
     from camoufox.utils import Screen
 from playwright.async_api import Error as PlaywrightError
@@ -1667,8 +1668,8 @@ async def run_renewal():
             proxy_config['password'] = parsed.password
         options['proxy'] = proxy_config
     
-    logging.info('Launching browser...')
-    async with AsyncCamoufox(**options) as browser:
+    logging.info('Launching browser with %s...', AsyncCamoucat.__module__)
+    async with AsyncCamoucat(**options) as browser:
         logging.info('Running browser version: %s', browser.version)
         context = await create_browser_context(browser)
         page = await context.new_page()

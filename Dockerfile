@@ -24,14 +24,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 
 # Install Python dependencies
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade pip && \
+    python -m pip install --no-cache-dir -r requirements.txt && \
+    python -m pip check
 
 # Install Playwright OS dependencies (specifically only for Firefox to save space)
-RUN playwright install-deps firefox
+RUN python -m playwright install-deps firefox
 
-# Run Camoufox fetch to download and properly set up the patched Firefox binaries during build
-RUN python -m camoufox fetch
+# Fetch the browser paired with the pinned Camoucat package.
+RUN python -m camoucat fetch
 
 # Copy the entire project code into the working directory
 COPY . /app

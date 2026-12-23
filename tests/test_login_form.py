@@ -21,7 +21,7 @@ class LoginFormTests(unittest.IsolatedAsyncioTestCase):
             browser = await engine.launch(executable_path=executable)
         except PlaywrightError as exc:
             if not executable and "Executable doesn't exist" in str(exc):
-                self.skipTest('Install Playwright Chromium or set PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH to Camoufox')
+                self.skipTest('Install Playwright Chromium or set PLAYWRIGHT_FIREFOX_EXECUTABLE_PATH to Camoucat')
             raise
         self.addAsyncCleanup(browser.close)
         self.page = await browser.new_page(offline=True)

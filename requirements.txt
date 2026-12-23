@@ -1,4 +1,4 @@
-camoufox[geoip]
+camoucat[geoip]==0.5.12
 aiohttp
 playwright-captcha==0.1.1
 tensorflow>=2.20.0

@@ -23,6 +23,7 @@ jobs:
             renewal-state-
 
       - name: Set up Python
+        id: setup-python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -36,27 +37,30 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          pip install --upgrade pip
-          pip install -r requirements.txt
-          sudo $(which playwright) install-deps firefox
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python -m playwright install-deps firefox
 
-      - name: Resolve Camoufox version
-        id: camoufox-meta
+      - name: Locate Camoucat model data in the current Python environment
+        id: camoucat-data
         run: |
-          VERSION=$(pip show camoufox | grep Version: | awk '{print $2}')
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Camoufox version: $VERSION"
+          model_dir=$(python -c 'from camoucore.fpgen_model import fpgen_data_dir; print(fpgen_data_dir())')
+          echo "model_dir=$model_dir" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Camoufox browser
-        id: cache-camoufox
+      - name: Cache Camoucat browser, GeoIP and model data
+        id: cache-camoucat
         uses: actions/cache@v5
         with:
-          path: ~/.cache/camoufox
-          key: camoufox-${{ steps.camoufox-meta.outputs.version }}-${{ runner.os }}
+          path: |
+            ~/.cache/camoucat
+            ~/.cache/camoucore/geoip
+            ${{ steps.camoucat-data.outputs.model_dir }}
+          key: camoucat-${{ runner.os }}-${{ runner.arch }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('requirements.txt') }}
 
-      - name: Fetch Camoufox browser
-        if: steps.cache-camoufox.outputs.cache-hit != 'true'
-        run: python -m camoufox fetch
+      - name: Fetch Camoucat browser
+        if: steps.cache-camoucat.outputs.cache-hit != 'true'
+        run: python -m camoucat fetch
 
       - name: Run renewal bot
         env:
@@ -102,7 +106,7 @@ jobs:
       - name: Get timestamp
         id: timestamp
         if: always()
-        run: echo "date=$(TZ=Asia/Tokyo date +'%Y%m%d_%H%M%S')" >> $GITHUB_OUTPUT
+        run: echo "date=$(TZ=Asia/Tokyo date +'%Y%m%d_%H%M%S')" >> "$GITHUB_OUTPUT"
 
       - name: Encrypt artifacts
         if: always()
@@ -111,7 +115,7 @@ jobs:
             -p"${{ secrets.PASSWORD }}" \
             -mhe=on \
             artifacts_${{ steps.timestamp.outputs.date }}.7z \
-            recording.webm *.png 2>/dev/null || true
+            recording.webm ./*.png 2>/dev/null || true
 
       - name: Upload encrypted artifacts
         if: always()

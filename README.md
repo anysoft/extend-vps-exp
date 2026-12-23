@@ -37,7 +37,7 @@ NOTICE_BARK_SOUND=
 NOTICE_LARK_ENABLED=false
 NOTICE_LARK_WEBHOOK=https://open.larksuite.com/open-apis/bot/v2/hook/your_hook
 NOTICE_LARK_SECRET=your_signing_secret
-DEBUG=true \
+DEBUG=false
 ```
 
 通知渠道按 Telegram → 钉钉 → Bark → Lark 的顺序串行发送。单个渠道发送失败不会阻断后续渠道；将对应的 `NOTICE_*_ENABLED` 设置为 `true` 即可启用。
@@ -50,55 +50,62 @@ DEBUG=true \
 
 如果 XServer 提示安全检查失败并建议刷新，且账号、密码输入框仍为空，脚本会分别等待 2 秒、4 秒，最多重新打开登录页两次。刷新后仅等待页面自行完成验证。填表前的检查和两次刷新共用 120 秒，未收到验证结果就停止并告警。账号锁定、密码错误、已填表或页面已安排自动提交时不会触发刷新。
 
-## 服务器检查与更新浏览器
+## 现有服务器升级到 Camoucat
 
-`main.py` 不会在每次运行时升级浏览器。启动日志中的 `Execution host` 会显示执行主机、解释器路径和包版本，实际启动浏览器后还会记录 `Running browser version`。命中到期日缓存时不会启动浏览器。
+项目使用 Python 3.11 及以上版本，推荐 3.11。[Camoufox 已更名为 Camoucat](https://pypi.org/project/camoufox/)。`requirements.txt` 固定使用 `camoucat[geoip]==0.5.12`，默认配套[浏览器 159.0-beta.48](https://github.com/daijro/camoucat/releases/tag/v159.0-beta.48)。只更新代码无法安装浏览器。定时运行 `main.py` 不会例行升级依赖。
 
-以定时任务的用户进入项目目录，将 `PY` 设为该任务使用的 Python 路径。升级请避开任务执行时间，保留现有浏览器缓存和虚拟环境以便回退。
+### 升级前
 
-```bash
-PY="$PWD/.venv/bin/python"
-"$PY" -m pip list | grep -E '^(camoufox|camoucat|camoucore|playwright) '
-```
-
-### Linux 上已有 159.0-beta.48 却报 CamoufoxNotInstalled
-
-[Camoufox 已更名为 Camoucat](https://pypi.org/project/camoufox/)。旧版 Camoufox 0.5.6 会查找 `camoufox-bin`，而 [159.0-beta.48 对应 Camoucat 0.5.12](https://github.com/daijro/camoucat/releases/tag/v159.0-beta.48)，Linux 包内的程序叫 `camoucat-bin`。如果报错目录只有后者，继续用旧启动器执行 `fetch` 仍可能报错。此时应配套更新 Python 启动器，无需改名或删除整个缓存。
-
-以下命令适用于当前项目虚拟环境，保留兼容包供使用旧导入路径的脚本调用。最后一行会核对实际程序路径和执行权限。
+先选一台节点，在定时任务空闲时用运行任务的系统用户执行以下命令。把示例路径替换为实际仓库目录。保留原来的 `.env`、`browser_state.json` 和 `renewal_state.json`，无需清理缓存或重新复制配置。
 
 ```bash
-"$PY" -m pip install --upgrade 'camoufox[geoip]==0.5.11' 'camoucat[geoip]==0.5.12'
-"$PY" -m pip check
-"$PY" -m camoucat fetch
-"$PY" -c 'import os, sys; from camoucat.pkgman import launch_path; p = launch_path(); print(p); sys.exit(0 if os.path.isfile(p) and os.access(p, os.X_OK) else 1)'
+cd /apps/github/extend-vps-exp
+git pull --ff-only
 ```
 
-### 使用独立环境试升级
+确认本地代码已包含新版安装脚本。以下三种方式选一种。`--python-only` 适用于已装好浏览器系统库的 Linux 服务器，需要 Python 3.11+ 和 `flock`（通常由 util-linux 提供）。它会安装项目依赖、运行 `pip check`、下载配套浏览器并用离线页面检查启动。整个过程不改系统软件包，不登录 XServer，也不触发续期。
 
-如果需要保留当前 Python 环境，建议先在一个节点用 Python 3.11 或更高版本建立单独的虚拟环境。下面的步骤会安装项目依赖、下载[配套浏览器](https://camoubrowser.com/python/installation/)并检查启动，不会运行续期任务。
+### NAS 复用原来的 .venv
 
 ```bash
-"$PY" -m venv .venv-next
-NEXT="$PWD/.venv-next/bin/python"
-"$NEXT" -m pip install --upgrade pip
-"$NEXT" -m pip install -r requirements.txt 'camoucat[geoip]'
-"$NEXT" -m pip check
-"$NEXT" -m camoucat fetch
-"$NEXT" -m camoucat version
-"$NEXT" - <<'PY'
-import asyncio
-import main
-
-async def check():
-    async with main.AsyncCamoufox(headless=True) as browser:
-        print('Browser version', browser.version)
-
-asyncio.run(check())
-PY
+bash ./fix_ubuntu_tiny_dependency.sh --python-only
 ```
 
-确认启动成功后，将该节点的定时任务解释器改为项目目录下的 `.venv-next/bin/python`。如遇兼容问题可切回原解释器。浏览器缓存可能由同一系统用户的多个环境共享，建议保留升级前的缓存备份。
+脚本默认复用项目的 `.venv/bin/python`，原定时命令可以保持不变。
+
+### VPS 复用 pyenv 解释器
+
+如果定时任务直接使用下列解释器，而且该环境专供本项目使用，可原地更新。
+
+```bash
+USE_VENV=0 PYTHON_BIN=/root/.pyenv/versions/3.11.15/bin/python \
+  bash ./fix_ubuntu_tiny_dependency.sh --python-only
+```
+
+### 独立环境升级与回退
+
+如果原环境与其他项目共用，或希望快速回退，建议用独立环境。将 `PYTHON_BIN` 指向当前节点的 Python 3.11 解释器。
+
+```bash
+PYTHON_BIN=/root/.pyenv/versions/3.11.15/bin/python VENV_DIR="$PWD/.venv-next" \
+  bash ./fix_ubuntu_tiny_dependency.sh --python-only
+```
+
+确认安装成功后，将定时任务里的解释器改为 `/apps/github/extend-vps-exp/.venv-next/bin/python`。需要回退时切回原解释器。原地升级会修改现有 Python 环境，pip 和 APT 的操作不会自动回滚。安装脚本不会卸载旧 Camoufox，也不会修改定时任务。
+
+### 验收和故障排查
+
+看到 `Camoucat 0.5.12 browser ...` 和 `Done` 表示启动检查通过。下次定时执行时，`Execution host` 会显示主机、解释器和包版本。若新旧包同时存在，项目优先使用 Camoucat，只有未安装 Camoucat 时才会尝试旧版 Camoufox。可通过 `Launching browser with camoucore.camoucat.async_api` 核实实际加载的模块，通过 `Running browser version` 确认浏览器版本。命中有效续期缓存时会跳过浏览器启动。多节点请逐台升级。
+
+如果旧版报 `CamoufoxNotInstalled`，即使已下载 `camoucat-bin`，旧启动器仍可能查找 `camoufox-bin`。先确认代码和定时任务所用的 Python 都已升级。Linux 安装脚本会优先创建独立的 `~/.cache/camoucat` 目录，保留 `~/.cache/camoufox`，设置了 `XDG_CACHE_HOME` 时以该路径为准。旧目录下的浏览器可能需要重新下载。无需手动改名或创建软链接。
+
+网络中断后可重新执行同一条安装命令。如果看到 `Move the incompatible cache`，将提示中的 Camoucat 目录移到备份位置后再重试，避免启动器清理其中的文件。
+
+Docker 用户更新代码后重新构建镜像即可，宿主机的 Python 包不会更新容器。GitHub Actions 使用独立的 Camoucat 缓存，首次运行会下载浏览器。
+
+```bash
+docker build -t extend-vps-bot:latest .
+```
 
 ## 本地图片验证码识别
 
@@ -107,7 +114,7 @@ XServer 数字验证码现在由 Python 进程内的 TensorFlow/Keras 模型识�
 依赖安装及测试：
 
 ```bash
-pip install -r requirements.txt
+python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
@@ -127,7 +134,7 @@ systemctl status tinyproxy
 
 ## 首次安装（Debian/Ubuntu）
 
-以下命令需要能够访问系统软件源、Python 包源和 Camoufox 下载地址。建议使用普通用户执行；脚本会在安装系统软件包时调用 `sudo`。如果当前已经是 `root`，脚本会直接执行 `apt-get`。
+以下命令适用于 64 位 x86 或 ARM 的 Debian/Ubuntu，需要能够访问系统软件源、Python 包源和 [Camoucat 下载地址](https://camoubrowser.com/python/installation/)。建议使用运行定时任务的普通用户执行。安装系统软件包时会请求 `sudo` 权限，root 用户可直接运行。
 
 ### 推荐：使用仓库安装脚本
 
@@ -135,7 +142,7 @@ systemctl status tinyproxy
 
 ```bash
 bash ./fix_ubuntu_tiny_dependency.sh
-cp .env.example .env
+test -e .env || cp .env.example .env
 chmod 600 .env
 ```
 
@@ -147,18 +154,18 @@ chmod 600 .env
 
 `fix_ubuntu_tiny_dependency.sh` 会完成：
 
-1. 安装 Python、Xvfb、FFmpeg、字体以及 Camoufox/Firefox 所需的 GTK、DBus、X11、NSS、音频等系统库。
-2. 创建或更新项目内的 `.venv`。
+1. 安装 Python、Xvfb、FFmpeg、字体以及 Camoucat/Firefox 所需的 GTK、DBus、X11、NSS、音频等系统库。
+2. 创建或复用项目内的 `.venv`。如果系统默认的 Python 低于 3.11，请先准备 Python 3.11 并用 `PYTHON_BIN=/实际路径/python3.11` 指定创建环境的解释器。
 3. 安装 `requirements.txt` 中的 Python 依赖。
 4. 执行 `playwright install-deps firefox` 安装 Firefox 运行时依赖。
-5. 执行 `python -m camoufox fetch` 下载 Camoufox 自己的浏览器版本。
-6. 启动一次无头浏览器访问 `https://example.com`，确认安装可用。
+5. 执行 `python -m camoucat fetch` 下载配套浏览器。
+6. 启动无头浏览器，打开离线测试页验证安装。
 
 脚本可以重复执行。系统软件包由 APT 管理，安装产生的系统级变化不会由脚本自动回滚。
 
 ### 手动安装
 
-不使用安装脚本时，可按以下顺序执行。请确保安装依赖、下载 Camoufox 和运行程序时使用同一个用户：
+手动安装时，请确保安装依赖、下载 Camoucat 和运行程序时使用同一个用户。
 
 ```bash
 sudo apt-get update
@@ -174,19 +181,22 @@ sudo apt-get install -y --no-install-recommends \
 python3 -m venv .venv
 ./.venv/bin/python -m pip install --upgrade pip setuptools wheel
 ./.venv/bin/python -m pip install -r requirements.txt
+./.venv/bin/python -m pip check
 
 # 当前用户不是 root 时保留 sudo；root 用户去掉 sudo。
 sudo ./.venv/bin/python -m playwright install-deps firefox
-./.venv/bin/python -m camoufox fetch
+mkdir -p -- "${XDG_CACHE_HOME:-$HOME/.cache}/camoucat"
+./.venv/bin/python -m camoucat fetch
 
-cp .env.example .env
+test -e .env || cp .env.example .env
 chmod 600 .env
+# 填好 .env 后再运行
 ./.venv/bin/python main.py
 ```
 
-不要执行 `playwright install firefox`：Camoufox 使用自己的 Firefox build，只需要 Playwright 帮它安装系统依赖。
+Camoucat 自带浏览器，只需 Playwright 安装系统依赖，无需执行 `playwright install firefox`。
 
-### Camoufox 启动失败排查
+### Camoucat 启动失败排查
 
 如果日志包含：
 
@@ -218,11 +228,11 @@ grep -RniE 'bullseye|debian-security' \
   /etc/apt/sources.list.d/
 ```
 
-如果命令行显示已经激活 `.venv`，但 traceback 仍然从 `/root/.pyenv/...` 加载 Camoufox，可通过下面命令确认实际解释器，并始终使用 `.venv/bin/python` 启动：
+如果命令行显示已经激活 `.venv`，可通过以下命令确认实际解释器以及 Camoucat 的加载位置。pyenv 创建的虚拟环境仍可能从 pyenv 目录加载 Python 标准库。
 
 ```bash
 ./.venv/bin/python -c 'import sys; print(sys.executable)'
-./.venv/bin/python -c 'import camoufox; print(camoufox.__file__)'
+./.venv/bin/python -c 'import camoucat; print(camoucat.__file__)'
 ```
 
 我想去西門町，和大家一起喝珍珠奶茶。
