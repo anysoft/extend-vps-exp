@@ -54,17 +54,29 @@ DEBUG=true \
 
 `main.py` 不会在每次运行时升级浏览器。启动日志中的 `Execution host` 会显示执行主机、解释器路径和包版本，实际启动浏览器后还会记录 `Running browser version`。命中到期日缓存时不会启动浏览器。
 
-以定时任务的用户进入项目目录，将 `PY` 设为该任务使用的 Python 路径。以下命令可在旧版 Camoufox 上查看当前版本并更新到该包支持的浏览器版本。升级请避开任务执行时间，提前备份 `camoufox path` 输出的浏览器目录，旧版本在更新时可能先清理缓存。
+以定时任务的用户进入项目目录，将 `PY` 设为该任务使用的 Python 路径。升级请避开任务执行时间，保留现有浏览器缓存和虚拟环境以便回退。
 
 ```bash
 PY="$PWD/.venv/bin/python"
-"$PY" -m camoufox path
-"$PY" -m camoufox version
-"$PY" -m camoufox fetch
-"$PY" -m camoufox version
+"$PY" -m pip list | grep -E '^(camoufox|camoucat|camoucore|playwright) '
 ```
 
-旧包显示已是最新兼容版本时，重复执行 `fetch` 不会跨版本升级 Python 包。上游已将 [Camoufox 更名为 Camoucat](https://pypi.org/project/camoufox/)，新版保留了旧导入路径。建议先在一个节点用 Python 3.11 或更高版本建立单独的虚拟环境，保留原环境以便回退。下面的步骤会安装项目依赖、下载[配套浏览器](https://camoubrowser.com/python/installation/)并离线检查启动，不会运行续期任务。
+### Linux 上已有 159.0-beta.48 却报 CamoufoxNotInstalled
+
+[Camoufox 已更名为 Camoucat](https://pypi.org/project/camoufox/)。旧版 Camoufox 0.5.6 会查找 `camoufox-bin`，而 [159.0-beta.48 对应 Camoucat 0.5.12](https://github.com/daijro/camoucat/releases/tag/v159.0-beta.48)，Linux 包内的程序叫 `camoucat-bin`。如果报错目录只有后者，继续用旧启动器执行 `fetch` 仍可能报错。此时应配套更新 Python 启动器，无需改名或删除整个缓存。
+
+以下命令适用于当前项目虚拟环境，保留兼容包供使用旧导入路径的脚本调用。最后一行会核对实际程序路径和执行权限。
+
+```bash
+"$PY" -m pip install --upgrade 'camoufox[geoip]==0.5.11' 'camoucat[geoip]==0.5.12'
+"$PY" -m pip check
+"$PY" -m camoucat fetch
+"$PY" -c 'import os, sys; from camoucat.pkgman import launch_path; p = launch_path(); print(p); sys.exit(0 if os.path.isfile(p) and os.access(p, os.X_OK) else 1)'
+```
+
+### 使用独立环境试升级
+
+如果需要保留当前 Python 环境，建议先在一个节点用 Python 3.11 或更高版本建立单独的虚拟环境。下面的步骤会安装项目依赖、下载[配套浏览器](https://camoubrowser.com/python/installation/)并检查启动，不会运行续期任务。
 
 ```bash
 "$PY" -m venv .venv-next

@@ -14,11 +14,18 @@ import aiohttp
 import time
 from datetime import date, datetime
 from importlib.metadata import PackageNotFoundError, version as package_version
-from zoneinfo import ZoneInfo
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
-from camoufox.async_api import AsyncCamoufox
-from camoufox.utils import Screen
+
+if find_spec('camoucat') is not None:
+    from camoucat.async_api import AsyncCamoucat as AsyncCamoufox
+    from camoucat.exceptions import CamoucatNotInstalled as BrowserNotInstalled
+    from camoucat.utils import Screen
+else:
+    from camoufox.async_api import AsyncCamoufox
+    from camoufox.exceptions import CamoufoxNotInstalled as BrowserNotInstalled
+    from camoufox.utils import Screen
 from playwright.async_api import Error as PlaywrightError
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 from playwright_captcha.utils.camoufox_add_init_script.add_init_script import get_addon_path
@@ -1589,6 +1596,26 @@ async def close_free_user_campaign_modal(page):
 
 async def main():
     load_local_env()
+    try:
+        await run_renewal()
+    except Exception as exc:
+        logging.exception('Script error')
+        if isinstance(exc, BrowserNotInstalled):
+            reason = '找不到浏览器可执行文件，请核对当前 Python 环境的 Camoufox / Camoucat 版本与浏览器安装目录'
+        else:
+            reason = summarize_error_for_notice(exc)
+        try:
+            await send_notice(
+                '❌ XServer VPS 续期失败\n'
+                f'失败原因: {reason}\n'
+                f'日本日期: {now_in_jst().date().isoformat()}',
+            )
+        except Exception:
+            logging.exception('Could not send failure notification')
+        raise SystemExit(1) from exc
+
+
+async def run_renewal():
     packages = []
     for name in ('camoufox', 'camoucat', 'playwright'):
         try:
@@ -1640,13 +1667,11 @@ async def main():
             proxy_config['password'] = parsed.password
         options['proxy'] = proxy_config
     
-    logging.info('Launching Camoufox in Python...')
+    logging.info('Launching browser...')
     async with AsyncCamoufox(**options) as browser:
         logging.info('Running browser version: %s', browser.version)
         context = await create_browser_context(browser)
         page = await context.new_page()
-        #context = await browser.new_context()
-        #page = await context.new_page()
         framework = FrameworkType.CAMOUFOX
 
         try:
@@ -1892,19 +1917,9 @@ async def main():
                 logging.info('DEBUG MODE: Keeping browser open for 60 seconds for inspection...')
                 await asyncio.sleep(60)
         
-        except Exception as e:
-            logging.error(f'Script Error: {e}')
+        except Exception:
             await capture_diagnostics(page, 'failure')
-            try:
-                today_jst = datetime.now(ZoneInfo('Asia/Tokyo')).date()
-                await send_notice(
-                    '❌ XServer VPS 续期失败\n'
-                    f'失败原因: {summarize_error_for_notice(e)}\n'
-                    f'日本日期: {today_jst.isoformat()}',
-                )
-            except Exception:
-                pass
-            sys.exit(1)
+            raise
         finally:
             await asyncio.sleep(2)
             await context.close()

@@ -1,11 +1,56 @@
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import main
 
 
 class NotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_browser_notifies_once_before_page_exists(self):
+        browser_manager = AsyncMock()
+        browser_manager.__aenter__.side_effect = main.BrowserNotInstalled('missing binary in /private/path')
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(main, 'load_local_env'),
+            patch.object(main, 'load_local_state', return_value={}),
+            patch.object(main, 'get_addon_path', return_value='addon'),
+            patch.object(main, 'AsyncCamoufox', return_value=browser_manager),
+            patch.object(main, 'capture_diagnostics') as diagnostics,
+            patch.object(main, 'send_notice') as notice,
+            self.assertLogs(level='ERROR'),
+            self.assertRaises(SystemExit) as result,
+        ):
+            await main.main()
+        self.assertEqual(result.exception.code, 1)
+        diagnostics.assert_not_awaited()
+        notice.assert_awaited_once()
+        message = notice.await_args.args[0]
+        self.assertIn('找不到浏览器可执行文件', message)
+        self.assertNotIn('/private/path', message)
+
+    async def test_error_after_launch_still_captures_page_and_alerts_once(self):
+        browser_manager = AsyncMock()
+        context = AsyncMock()
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(main, 'load_local_env'),
+            patch.object(main, 'load_local_state', return_value={}),
+            patch.object(main, 'get_addon_path', return_value='addon'),
+            patch.object(main, 'AsyncCamoufox', return_value=browser_manager),
+            patch.object(main, 'create_browser_context', return_value=context),
+            patch.object(main, 'goto_with_retries', side_effect=TimeoutError('navigation timeout')),
+            patch.object(main, 'capture_diagnostics') as diagnostics,
+            patch.object(main, 'send_notice') as notice,
+            patch.object(main.asyncio, 'sleep'),
+            self.assertLogs(level='ERROR'),
+            self.assertRaises(SystemExit),
+        ):
+            await main.main()
+        diagnostics.assert_awaited_once_with(context.new_page.return_value, 'failure')
+        context.close.assert_awaited_once()
+        notice.assert_awaited_once()
+        self.assertIn('navigation timeout', notice.await_args.args[0])
+
     async def test_bark_sends_to_comma_separated_device_keys(self):
         requests = []
 
