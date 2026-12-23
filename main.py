@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from browserforge.fingerprints import Screen
 from camoufox.async_api import AsyncCamoufox
+from playwright.async_api import Error as PlaywrightError
 from playwright_captcha import CaptchaType, ClickSolver, FrameworkType
 from playwright_captcha.utils.camoufox_add_init_script.add_init_script import get_addon_path
 from captcha import CaptchaRecognitionError, recognize_captcha
@@ -40,6 +41,9 @@ AGREEMENT_PATH = '/xapanel/myaccount/agreement/index'
 DASHBOARD_DETAIL_LINK_SELECTOR = 'a[href^="/xapanel/xvps/server/detail?id="]'
 LOGIN_MEMBER_ID_SELECTOR = '#memberid'
 LOGIN_PASSWORD_SELECTOR = '#user_password'
+LOGIN_SUBMIT_SELECTOR = '#login-submit, #login_area input[type="submit"][name="action_user_login"]'
+LOGIN_TURNSTILE_GRACE_SECONDS = 5
+LOGIN_TURNSTILE_TIMEOUT_MS = 120000
 OTP_INPUT_SELECTOR = 'input[name="auth_code"]'
 OTP_REMEMBER_DEVICE_SELECTOR = 'input[name="remember_device"][value="1"]'
 OTP_SUBMIT_SELECTOR = (
@@ -973,14 +977,18 @@ async def submit_otp_with_retries(page, otp_secret: str, max_attempts: int = 3):
     raise RuntimeError('Failed to complete two-step authentication after multiple attempts.')
 
 
-class LoginRejectedError(RuntimeError):
+class LoginStoppedError(RuntimeError):
+    """A login that must not be repeated by dashboard or browser recovery."""
+
+
+class LoginRejectedError(LoginStoppedError):
     """An explicit login rejection must never trigger automatic resubmission."""
 
 
 async def raise_if_login_rejected(page):
     if '/xapanel/login/' not in page.url:
         return
-    messages = await page.locator('.errorMessage:visible:not(#turnstile-error)').all_inner_texts()
+    messages = await page.locator('.errorMessage:visible:not(#turnstile-error):not(#passkeyLoginError)').all_inner_texts()
     message = ' '.join(' '.join(messages).split())
     if not message:
         return
@@ -996,59 +1004,118 @@ async def raise_if_login_rejected(page):
     raise LoginRejectedError(reason + '；已停止本次自动登录重试')
 
 
-async def login_turnstile_completed(page) -> bool:
-    # Never log the token. The login button itself is enabled even before verification.
+async def login_turnstile_state(page) -> str:
+    # Only return state labels. Never read a response from a different login method.
     return await page.evaluate("""() => {
-        const token = document.querySelector('input[name="cf-turnstile-response"]');
-        const error = document.querySelector('#turnstile-error');
-        const hasError = error && error.getClientRects().length > 0 && error.textContent.trim();
-        return !!(token && token.value.trim() && !hasError);
+        const form = document.querySelector('#user_password')?.form
+            || document.querySelector('form#login_area');
+        if (!form) return 'loading';
+        const error = form.querySelector('#turnstile-error');
+        if (error?.getClientRects().length && getComputedStyle(error).visibility !== 'hidden') {
+            const message = error.textContent.trim();
+            // XServer also uses the error box to announce a queued, automatic submit.
+            if (message.includes('完了すると自動で送信されます')) return 'auto_submit';
+            if (message.includes('有効期限')) return 'expired';
+            if (message.includes('読み込めません')) return 'load_failed';
+            if (message.includes('時刻設定')) return 'clock_error';
+            if (message.includes('タイムアウト')) return 'timeout';
+            if (message.includes('未完了')) return 'pending';
+            if (message) return 'error';
+        }
+        if (window.xsTurnstileLoadFailed === true) return 'load_failed';
+        const widget = form.querySelector('#turnstile-widget') || form.querySelector('.cf-turnstile');
+        const name = widget?.dataset.responseFieldName || 'cf-turnstile-response';
+        const fields = Array.from(form.elements).filter(field =>
+            field.name === name && field.matches('input, textarea')
+        );
+        const inWidget = fields.filter(field => widget?.contains(field));
+        const responses = inWidget.length ? inWidget : fields;
+        if (responses.some(field => !field.matches(':disabled') && field.value.trim())) return 'ready';
+        if (fields.length) return 'pending';
+        if (widget || error || form.querySelector('script[src*="challenges.cloudflare.com/turnstile/"]'))
+            return 'loading';
+        return 'absent';
     }""")
 
 
-async def ensure_login_turnstile(page):
-    # Check attachment rather than visibility: the widget can still be loading.
-    present = await page.locator(
-        '#turnstile-widget, .cf-turnstile, input[name="cf-turnstile-response"], '
-        'script[src*="challenges.cloudflare.com/turnstile/"]'
-    ).count()
-    if not present or await login_turnstile_completed(page):
-        return
-
-    logging.info('Login Turnstile detected; waiting for verification before submitting credentials...')
+async def run_login_solver(page):
     try:
         async with ClickSolver(framework=FrameworkType.CAMOUFOX, page=page) as solver:
-            solve_task = asyncio.create_task(solver.solve_captcha(
+            await asyncio.wait_for(solver.solve_captcha(
                 captcha_container=page,
                 captcha_type=CaptchaType.CLOUDFLARE_TURNSTILE,
-            ))
-            try:
-                deadline = time.monotonic() + 90
-                while True:
-                    # Verification can finish automatically while the solver is
-                    # still looking for a checkbox that has already disappeared.
-                    if await login_turnstile_completed(page):
-                        logging.info('Login Turnstile token received; stopping checkbox wait.')
-                        return
-                    if solve_task.done():
-                        await solve_task
-                        break
-                    if time.monotonic() >= deadline:
-                        break
-                    await asyncio.wait({solve_task}, timeout=0.25)
-            finally:
-                # Finish cancellation before the solver context restores page hooks.
-                if not solve_task.done():
-                    solve_task.cancel()
-                await asyncio.gather(solve_task, return_exceptions=True)
+            ), timeout=90)
     except Exception:
-        # Solver UI detection may fail even when the site received a valid token.
         logging.warning('Login Turnstile interaction did not confirm success; checking page verification state.')
 
-    if await wait_for_success(lambda: login_turnstile_completed(page), timeout_ms=30000):
-        logging.info('Login Turnstile verification completed.')
-        return
-    raise TimeoutError('Login Cloudflare Turnstile verification did not complete; credentials were not submitted.')
+
+def login_verification_problem(state: str) -> str:
+    return {
+        'loading': '登录表单未加载出验证控件',
+        'absent': '登录验证控件已消失',
+        'pending': '登录表单仍未收到验证结果',
+        'auto_submit': '页面正在等待验证完成后自动提交',
+        'expired': '验证已过期',
+        'load_failed': '验证控件加载失败，请检查网络或拦截设置',
+        'clock_error': '验证失败，请检查主机时间',
+        'timeout': '页面提示验证超时',
+    }.get(state, '登录页面提示验证失败')
+
+
+async def ensure_login_turnstile(page, timeout_ms: int = LOGIN_TURNSTILE_TIMEOUT_MS, *, previous: str | None = None) -> str:
+    started = time.monotonic()
+    deadline = started + timeout_ms / 1000
+    required = previous == 'ready'
+    task = None
+    try:
+        while True:
+            if await is_login_transition_started(page):
+                return 'advanced'
+            state = await login_turnstile_state(page)
+            if state != previous:
+                logging.info('Login Turnstile state: %s', state)
+            if state in ('ready', 'auto_submit') or (state == 'absent' and not required):
+                return state
+            # A temporary disappearance during a re-render is not a successful check.
+            required = True
+            previous = state
+            now = time.monotonic()
+            if now >= deadline or state in ('clock_error', 'load_failed'):
+                raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），未提交账号密码')
+            # Give automatic verification a chance to finish. Only the form's
+            # response can confirm success, regardless of when the task exits.
+            if state == 'pending' and task is None and now - started >= LOGIN_TURNSTILE_GRACE_SECONDS:
+                task = asyncio.create_task(run_login_solver(page))
+            await asyncio.sleep(min(0.25, deadline - now))
+    finally:
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def wait_for_primary_login(page, *, auto_submit: bool, timeout_ms: int = 30000):
+    started = time.monotonic()
+    deadline = started + (LOGIN_TURNSTILE_TIMEOUT_MS if auto_submit else timeout_ms) / 1000
+    while True:
+        try:
+            if await is_login_transition_started(page):
+                return
+            state = await login_turnstile_state(page)
+        except PlaywrightError:
+            # The login document can disappear mid-read during a normal redirect.
+            if page.is_closed() or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.25)
+            continue
+        if state == 'auto_submit' and not auto_submit:
+            logging.info('XServer queued the login form for automatic submission.')
+            auto_submit = True
+            deadline = started + LOGIN_TURNSTILE_TIMEOUT_MS / 1000
+        if time.monotonic() >= deadline or state in ('clock_error', 'load_failed'):
+            if state not in ('ready', 'absent'):
+                raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），已停止重复提交')
+            raise LoginStoppedError('等待 XServer 登录跳转超时，已停止重复提交')
+        await asyncio.sleep(0.25)
 
 
 async def submit_primary_login(page, email: str, password: str):
@@ -1058,16 +1125,28 @@ async def submit_primary_login(page, email: str, password: str):
         logging.info('Primary login form is not needed; current state is %s.', state)
         return
 
-    await page.locator(LOGIN_MEMBER_ID_SELECTOR).fill(email)
-    await page.locator(LOGIN_PASSWORD_SELECTOR).fill(password)
-    await ensure_login_turnstile(page)
-    await raise_if_login_rejected(page)
-    await click_submit_resiliently(
-        page.locator('text="ログインする"'),
-        'Primary login button',
-        timeout=5000,
-        success_check=lambda: is_login_transition_started(page),
-    )
+    verification = await ensure_login_turnstile(page)
+    if verification in ('absent', 'ready'):
+        await page.locator(LOGIN_MEMBER_ID_SELECTOR).fill(email)
+        await page.locator(LOGIN_PASSWORD_SELECTOR).fill(password)
+        # The widget may appear, reset or expire while the form is filled.
+        verification = await ensure_login_turnstile(page, previous=verification)
+    if verification == 'advanced':
+        return
+    try:
+        # XServer may defer a single submit until verification completes.
+        # Never retry the click or use a DOM fallback while that request is pending.
+        if verification != 'auto_submit':
+            if not await page.evaluate("""() => !!(
+                document.querySelector('#memberid')?.value.trim() && document.querySelector('#user_password')?.value
+            )"""):
+                raise LoginStoppedError('登录表单缺少账号或密码，已停止提交，请检查配置或页面是否刷新')
+            await page.locator(LOGIN_SUBMIT_SELECTOR).click(timeout=10000, no_wait_after=True)
+        await wait_for_primary_login(page, auto_submit=verification == 'auto_submit')
+    except PlaywrightError as exc:
+        if not page.is_closed() and login_url_has_advanced(page.url):
+            return
+        raise LoginStoppedError('无法确认 XServer 登录提交结果，已停止重复提交') from exc
 
 
 async def ensure_dashboard_loaded(page, otp_secret: str, email: str, password: str, timeout_ms: int = 90000):
@@ -1112,15 +1191,10 @@ async def ensure_dashboard_loaded(page, otp_secret: str, email: str, password: s
                 await submit_primary_login(page, email, password)
                 last_forced_dashboard_visit = time.time()
                 continue
-            except LoginRejectedError:
+            except LoginStoppedError:
                 raise
             except Exception as exc:
-                if (
-                    OTP_PATH in page.url
-                    or OTP_DO_PATH in page.url
-                    or AGREEMENT_PATH in page.url
-                    or '/xapanel/xvps/' in page.url
-                ):
+                if login_url_has_advanced(page.url):
                     logging.info('Login resubmit moved to %s; continuing recovery.', page.url)
                     continue
                 logging.warning(f'Login resubmit did not finish cleanly: {exc}')
@@ -1138,7 +1212,10 @@ async def ensure_dashboard_loaded(page, otp_secret: str, email: str, password: s
 
 async def is_login_transition_started(page) -> bool:
     await raise_if_login_rejected(page)
-    current_url = page.url
+    return login_url_has_advanced(page.url)
+
+
+def login_url_has_advanced(current_url: str) -> bool:
     return (
         OTP_PATH in current_url
         or OTP_DO_PATH in current_url
@@ -1185,7 +1262,7 @@ async def retry_browser_operation(
 
         try:
             return await operation()
-        except LoginRejectedError:
+        except LoginStoppedError:
             raise
         except Exception as exc:
             last_error = exc

@@ -130,52 +130,65 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_error_message_allows_login(self):
         await main.raise_if_login_rejected(self.rejection_page('  '))
 
+    def login_page(self, state):
+        page = self.rejection_page('')
+        page.is_closed.return_value = False
+        page.evaluate = AsyncMock(return_value=state)
+        page.locator.return_value.fill = AsyncMock()
+        page.locator.return_value.click = AsyncMock()
+        return page
+
     async def test_login_without_widget_does_not_invoke_solver(self):
-        page = MagicMock()
-        page.locator.return_value.count = AsyncMock(return_value=0)
+        page = self.login_page('absent')
         with patch.object(main, 'ClickSolver') as solver:
-            await main.ensure_login_turnstile(page)
+            self.assertEqual(await main.ensure_login_turnstile(page), 'absent')
         solver.assert_not_called()
 
     async def test_already_verified_widget_does_not_invoke_solver(self):
-        page = MagicMock()
-        page.locator.return_value.count = AsyncMock(return_value=1)
-        page.evaluate = AsyncMock(return_value=True)
+        page = self.login_page('ready')
         with patch.object(main, 'ClickSolver') as solver:
-            await main.ensure_login_turnstile(page)
+            self.assertEqual(await main.ensure_login_turnstile(page), 'ready')
+        solver.assert_not_called()
+
+    async def test_auto_verification_during_widget_reload(self):
+        page = self.login_page('loading')
+        page.evaluate.side_effect = ['loading', 'pending', 'absent', 'ready']
+        with patch.object(main, 'ClickSolver') as solver, patch.object(main.asyncio, 'sleep', new=AsyncMock()):
+            self.assertEqual(await main.ensure_login_turnstile(page), 'ready')
         solver.assert_not_called()
 
     async def test_solver_error_with_valid_token_still_allows_login(self):
-        page = MagicMock()
-        page.locator.return_value.count = AsyncMock(return_value=1)
-        page.evaluate = AsyncMock(side_effect=[False, False, True])
+        page = self.login_page('pending')
+        page.evaluate.side_effect = ['pending', 'ready']
         solver = AsyncMock()
         solver.solve_captcha.side_effect = RuntimeError('success element missing')
         manager = AsyncMock()
         manager.__aenter__.return_value = solver
-        with patch.object(main, 'ClickSolver', return_value=manager):
-            await main.ensure_login_turnstile(page)
+        with (
+            patch.object(main, 'ClickSolver', return_value=manager),
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
+        ):
+            self.assertEqual(await main.ensure_login_turnstile(page), 'ready')
         solver.solve_captcha.assert_awaited_once()
 
     async def test_solver_success_without_token_is_rejected(self):
-        page = MagicMock()
-        page.locator.return_value.count = AsyncMock(return_value=1)
-        page.evaluate = AsyncMock(return_value=False)
+        page = self.login_page('pending')
+        manager = AsyncMock()
         with (
-            patch.object(main, 'ClickSolver', return_value=AsyncMock()),
-            patch.object(main, 'wait_for_success', new=AsyncMock(return_value=False)),
+            patch.object(main, 'ClickSolver', return_value=manager),
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
         ):
-            with self.assertRaisesRegex(TimeoutError, 'credentials were not submitted'):
-                await main.ensure_login_turnstile(page)
+            with self.assertRaisesRegex(main.LoginStoppedError, '未收到验证结果'):
+                await main.ensure_login_turnstile(page, timeout_ms=100)
+        manager.__aenter__.return_value.solve_captcha.assert_awaited_once()
 
     async def test_token_arriving_during_checkbox_wait_cancels_and_cleans_solver(self):
-        page = MagicMock()
-        page.locator.return_value.count = AsyncMock(return_value=1)
+        page = self.login_page('pending')
         verified = asyncio.Event()
         cancelled = asyncio.Event()
 
         async def completed(page):
-            return verified.is_set()
+            return 'ready' if verified.is_set() else 'pending'
 
         async def solve(**kwargs):
             verified.set()
@@ -196,22 +209,75 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         manager.__aexit__.side_effect = cleanup
         with (
             patch.object(main, 'ClickSolver', return_value=manager),
-            patch.object(main, 'login_turnstile_completed', side_effect=completed),
+            patch.object(main, 'login_turnstile_state', side_effect=completed),
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
         ):
             await asyncio.wait_for(main.ensure_login_turnstile(page), timeout=2)
         manager.__aexit__.assert_awaited_once()
 
     async def test_failed_verification_prevents_login_click(self):
-        page = MagicMock()
-        page.locator.return_value.fill = AsyncMock()
-        with (
-            patch.object(main, 'wait_for_login_entry_state', new=AsyncMock(return_value='login_form')),
-            patch.object(main, 'ensure_login_turnstile', new=AsyncMock(side_effect=TimeoutError('verification'))),
-            patch.object(main, 'click_submit_resiliently', new=AsyncMock()) as click,
-        ):
-            with self.assertRaises(TimeoutError):
+        page = self.login_page('load_failed')
+        with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
+            with self.assertRaisesRegex(main.LoginStoppedError, '验证控件加载失败'):
                 await main.submit_primary_login(page, 'test', 'test')
-        click.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_expired_widget_cannot_use_an_old_response(self):
+        page = self.login_page('expired')
+        with self.assertRaisesRegex(main.LoginStoppedError, '已过期'):
+            await main.ensure_login_turnstile(page, timeout_ms=0)
+
+    async def test_reset_form_does_not_submit_empty_credentials(self):
+        page = self.login_page('ready')
+        page.evaluate.side_effect = ['ready', 'ready', False]
+        with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
+            with self.assertRaisesRegex(main.LoginStoppedError, '缺少账号或密码'):
+                await main.submit_primary_login(page, 'test', 'test')
+        page.locator.return_value.click.assert_not_awaited()
+
+    async def test_navigation_during_form_read_does_not_repeat_submit(self):
+        page = self.login_page('ready')
+        page.evaluate.side_effect = ['ready', 'ready', True, main.PlaywrightError('context destroyed')]
+
+        async def advance(_):
+            page.url = main.OTP_PATH
+
+        with (
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main.asyncio, 'sleep', side_effect=advance),
+        ):
+            await main.submit_primary_login(page, 'test', 'test')
+        page.locator.return_value.click.assert_awaited_once()
+
+    async def test_uncertain_login_is_not_repeated_by_dashboard_recovery(self):
+        page = self.login_page('ready')
+        page.locator.return_value.first.is_visible = AsyncMock(return_value=False)
+        page.locator.return_value.click.side_effect = main.PlaywrightError('click timeout')
+        with (
+            patch.object(main, 'safe_is_visible', return_value=False),
+            patch.object(main, 'wait_for_login_entry_state', return_value='login_form'),
+            patch.object(main, 'goto_with_retries') as goto,
+        ):
+            with self.assertRaisesRegex(main.LoginStoppedError, '已停止重复提交'):
+                await main.retry_browser_operation(
+                    lambda: main.ensure_dashboard_loaded(page, '', 'user', 'password'), 'dashboard'
+                )
+        page.locator.return_value.click.assert_awaited_once()
+        goto.assert_not_awaited()
+
+    async def test_queued_form_is_not_clicked_when_response_arrives(self):
+        page = self.login_page('auto_submit')
+
+        async def advance(_):
+            page.url = main.DASHBOARD_URL
+            return 'ready'
+
+        with patch.object(main, 'wait_for_login_entry_state', return_value='login_form'):
+            page.evaluate.side_effect = ['auto_submit', 'ready']
+            with patch.object(main.asyncio, 'sleep', side_effect=advance):
+                await main.submit_primary_login(page, 'test', 'test')
+        page.locator.return_value.fill.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
 
     async def test_checks_remember_device_before_otp_submission(self):
         checkbox = FakeLocator(checked=False)
