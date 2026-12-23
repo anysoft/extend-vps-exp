@@ -259,7 +259,7 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_refresh_twice_then_only_one_login_submission(self):
         page = self.login_page('reload_suggested')
-        page.evaluate.side_effect = ['reload_suggested'] * 4 + ['pending', 'ready', 'ready', True]
+        page.evaluate.side_effect = ['reload_suggested', 'reload_suggested', True] * 2 + ['pending', 'ready', 'ready', True]
 
         async def submitted(**kwargs):
             page.url = main.DASHBOARD_URL
@@ -278,7 +278,24 @@ class LoginFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([call.args[0] for call in sleep.await_args_list[:2]], [2, 4])
         self.assertEqual(page.locator.return_value.fill.await_count, 2)
         page.locator.return_value.click.assert_awaited_once()
-        task.assert_not_called()
+        task.assert_called_once_with(page)
+
+    async def test_pending_gets_three_independent_verification_rounds(self):
+        page = self.login_page('pending')
+        page.evaluate.return_value = True
+        with (
+            patch.object(main, 'login_turnstile_state', return_value='pending'),
+            patch.object(main, 'LOGIN_REFRESH_DELAYS', (0, 0)),
+            patch.object(main, 'LOGIN_TURNSTILE_TIMEOUT_MS', 100),
+            patch.object(main, 'LOGIN_TURNSTILE_GRACE_SECONDS', 0),
+            patch.object(main, 'run_login_solver') as task,
+            self.assertRaises(main.LoginVerificationTimeout),
+        ):
+            await main.check_login_before_fill(page)
+        self.assertEqual(task.await_count, 3)
+        self.assertEqual(page.goto.await_count, 2)
+        page.locator.return_value.fill.assert_not_awaited()
+        page.locator.return_value.click.assert_not_awaited()
 
     async def test_refresh_budget_is_not_multiplied_by_browser_recovery(self):
         page = self.login_page('reload_suggested')

@@ -990,6 +990,10 @@ class LoginStoppedError(RuntimeError):
     """A login that must not be repeated by dashboard or browser recovery."""
 
 
+class LoginVerificationTimeout(LoginStoppedError):
+    """A verification wait expired without a definitive rejection."""
+
+
 class LoginRejectedError(LoginStoppedError):
     """An explicit login rejection must never trigger automatic resubmission."""
 
@@ -1080,12 +1084,12 @@ def login_verification_problem(state: str) -> str:
 
 async def ensure_login_turnstile(
     page, timeout_ms: int = LOGIN_TURNSTILE_TIMEOUT_MS, *, previous: str | None = None,
-    passive: bool = False,
+    require_verification: bool = False,
 ) -> str:
     started = time.monotonic()
     deadline = started + timeout_ms / 1000
     before_fill = previous is None
-    required = previous == 'ready' or passive
+    required = previous == 'ready' or require_verification
     task = None
     try:
         while True:
@@ -1102,11 +1106,13 @@ async def ensure_login_turnstile(
             required = True
             previous = state
             now = time.monotonic()
+            if now >= deadline and state in ('pending', 'loading', 'timeout'):
+                raise LoginVerificationTimeout(f'Cloudflare Turnstile 验证超时（{login_verification_problem(state)}），未提交账号密码')
             if now >= deadline or state in LOGIN_TURNSTILE_STOP_STATES:
                 raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），未提交账号密码')
             # Give automatic verification a chance to finish. Only the form's
             # response can confirm success, regardless of when the task exits.
-            if not passive and state == 'pending' and task is None and now - started >= LOGIN_TURNSTILE_GRACE_SECONDS:
+            if state == 'pending' and task is None and now - started >= LOGIN_TURNSTILE_GRACE_SECONDS:
                 task = asyncio.create_task(run_login_solver(page))
             await asyncio.sleep(min(0.25, deadline - now))
     finally:
@@ -1115,42 +1121,49 @@ async def ensure_login_turnstile(
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def check_login_before_fill(page) -> tuple[str, bool]:
-    # Only a site-requested refresh of an empty form is safe. The verification
-    # task has already been cancelled and cleaned up when the check returns.
-    deadline = time.monotonic() + LOGIN_TURNSTILE_TIMEOUT_MS / 1000
-    refreshes = 0
-    passive = False
-    while True:
-        remaining = max(0, int((deadline - time.monotonic()) * 1000))
-        state = await ensure_login_turnstile(page, timeout_ms=remaining, passive=passive)
-        if state != 'reload_suggested':
-            return state, passive
-        passive = True
-        if refreshes >= len(LOGIN_REFRESH_DELAYS) or page.url != LOGIN_URL:
-            break
-        delay = LOGIN_REFRESH_DELAYS[refreshes]
-        if time.monotonic() + delay >= deadline:
-            break
-        logging.warning('XServer requested a login page refresh. Waiting %s seconds...', delay)
+async def check_login_before_fill(page) -> str:
+    for attempt in range(len(LOGIN_REFRESH_DELAYS) + 1):
+        logging.info('Login verification attempt %s/%s (timeout %sms)',
+                     attempt + 1, len(LOGIN_REFRESH_DELAYS) + 1, LOGIN_TURNSTILE_TIMEOUT_MS)
+        try:
+            state = await ensure_login_turnstile(
+                page, timeout_ms=LOGIN_TURNSTILE_TIMEOUT_MS, require_verification=attempt > 0,
+            )
+        except LoginVerificationTimeout:
+            if attempt == len(LOGIN_REFRESH_DELAYS) or page.url != LOGIN_URL:
+                raise
+            reason = 'Login verification timed out'
+        else:
+            if state != 'reload_suggested':
+                return state
+            if attempt == len(LOGIN_REFRESH_DELAYS) or page.url != LOGIN_URL:
+                break
+            reason = 'XServer requested a login page refresh'
+
+        delay = LOGIN_REFRESH_DELAYS[attempt]
+        logging.warning('%s. Waiting %s seconds before retry...', reason, delay)
         await asyncio.sleep(delay)
         try:
             if await is_login_transition_started(page):
-                return 'advanced', True
-            if page.url != LOGIN_URL or await login_turnstile_state(page) != 'reload_suggested':
-                continue
-            remaining = int((deadline - time.monotonic()) * 1000)
-            if remaining <= 0:
-                break
-            refreshes += 1
-            logging.info('Reopening login page (%s/%s)...', refreshes, len(LOGIN_REFRESH_DELAYS))
-            # A fresh GET cannot replay a POST. Do not multiply retries via goto_with_retries.
-            await page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=min(30000, remaining))
+                return 'advanced'
+            state = await login_turnstile_state(page)
+            if state in ('ready', 'auto_submit'):
+                return state
+            if state not in ('reload_suggested', 'pending', 'loading', 'timeout'):
+                raise LoginStoppedError(f'Cloudflare Turnstile 验证未完成（{login_verification_problem(state)}），未提交账号密码')
+            # Recheck both fields after the delay, including on a local timeout.
+            if page.url != LOGIN_URL or not await page.evaluate("""() =>
+                document.querySelector('#memberid')?.value === '' &&
+                document.querySelector('#user_password')?.value === ''
+            """):
+                raise LoginStoppedError('无法确认登录表单为空，已停止刷新')
+            logging.info('Reopening login page (%s/%s)...', attempt + 1, len(LOGIN_REFRESH_DELAYS))
+            await page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=30000)
         except PlaywrightError as exc:
             if login_url_has_advanced(page.url):
-                return 'advanced', True
+                return 'advanced'
             raise LoginStoppedError('重新加载 XServer 登录页失败，未提交账号密码') from exc
-    raise LoginStoppedError(f'Cloudflare Turnstile 安全检查失败（已刷新登录页 {refreshes} 次），未提交账号密码')
+    raise LoginStoppedError(f'Cloudflare Turnstile 安全检查失败（已刷新登录页 {attempt} 次），未提交账号密码')
 
 
 async def wait_for_primary_login(page, *, auto_submit: bool, timeout_ms: int = 30000):
@@ -1185,12 +1198,12 @@ async def submit_primary_login(page, email: str, password: str):
         logging.info('Primary login form is not needed; current state is %s.', state)
         return
 
-    verification, passive = await check_login_before_fill(page)
+    verification = await check_login_before_fill(page)
     if verification in ('absent', 'ready'):
         await page.locator(LOGIN_MEMBER_ID_SELECTOR).fill(email)
         await page.locator(LOGIN_PASSWORD_SELECTOR).fill(password)
         # The widget may appear, reset or expire while the form is filled.
-        verification = await ensure_login_turnstile(page, previous=verification, passive=passive)
+        verification = await ensure_login_turnstile(page, previous=verification)
     if verification == 'advanced':
         return
     try:
